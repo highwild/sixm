@@ -854,7 +854,7 @@ impl Host {
         // The model is a string: a Lua number can't hold 64 bits.
         let fleet = instance.clone();
         vm.function("", "spawn_car", move |_, (id, model, options): (u32, String, Value)| {
-            let (mut handoff, mut place) = (false, None);
+            let (mut handoff, mut place, mut version) = (false, None, Some(0));
             if let Value::Table(t) = &options {
                 handoff = matches!(t.raw_get::<Value>("handoff")?, Value::Boolean(true));
                 // `at = {x, y, z}` and `heading` (degrees): a held car there.
@@ -863,9 +863,14 @@ impl Host {
                     let heading: Option<f32> = t.raw_get("heading")?;
                     place = Some((pos, heading.unwrap_or(0.)));
                 }
+                // One of the model's presets: its police version, say.
+                if let Some(hex) = t.raw_get::<Option<String>>("version")? {
+                    version = u32::from_str_radix(&hex, 16).ok();
+                }
             }
+            let Some(version) = version else { return Ok(None) };
             Ok(u64::from_str_radix(&model, 16).ok().and_then(|model| {
-                if handoff { h.spawn_held_car_at(&fleet, id, model, place) } else { h.spawn_car(id, model, 5.0) }
+                if handoff { h.spawn_held_car_at(&fleet, id, model, place, version) } else { h.spawn_car(id, model, 5.0) }
             }))
         })?;
         let h = self.handle.clone();
