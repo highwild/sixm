@@ -1036,6 +1036,21 @@ pub fn give_weapon(m: &Mod, ped: Guid, weapon: u32) {
     m.call(n::_GIVE_WEAPON_TO_PED_BY_DESCRIPTOR, &args);
 }
 
+/// Sets the ammo for `weapon`'s ammo type to `amount`, or with none to the
+/// most the ped may carry. From Kerosene's `fillAmmo` (docs/CREDITS.md):
+/// 9999, which the game cuts to its own limit, when that can't be read.
+/// False for a weapon that takes no ammo (a knife, a bat).
+pub fn fill_ammo(m: &Mod, ped: Guid, weapon: u32, amount: Option<i32>) -> bool {
+    let Some(kind) = m.call(n::GET_PED_AMMO_TYPE_FROM_WEAPON, &Args::new().guid(ped).uint(weapon)).map(|r| r.uint()) else { return false };
+    if kind == 0 { return false; }
+    let amount = amount.unwrap_or_else(|| {
+        let mut most = 0i32;
+        m.call(n::GET_MAX_AMMO, &Args::new().guid(ped).ptr(&raw mut most).uint(weapon));
+        if most > 0 { most } else { 9999 }
+    });
+    m.call(n::SET_PED_AMMO_BY_TYPE, &Args::new().guid(ped).uint(kind).int(amount).int(0)).is_some()
+}
+
 /// How far along the camera's view the aim point is taken to be (m).
 const AIM_REACH: f32 = 60.0;
 

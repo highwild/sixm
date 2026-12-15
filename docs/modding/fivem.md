@@ -60,6 +60,7 @@ nothing: use a page or a notice.
 | `CreateVehicle` + `TaskWarpPedIntoVehicle` | `spawn_car(player, model)` on the server: it comes in front of them, and everyone sees it |
 | `DeleteEntity(vehicle)` | `remove_object(car)` on the server |
 | `SetPlayerModel` | `skin.set(model)` in the game |
+| `SetPedAmmo`, `AddAmmoToPed` | `ammo.fill(amount)` in the game, for the weapon in the player's hands |
 | `SetPlayerRoutingBucket` | `set_zone(player, n)` on the server |
 | `weaponDamageEvent` + `CancelEvent` | `on("impact", ...)` and return `false` |
 | `IsControlJustPressed` | `input.pressed("e")` in the game, or `RegisterKeyMapping` |
