@@ -815,6 +815,32 @@ fn valid(m: &Mod, h: &Held) -> bool {
         t.elapsed() < Duration::from_secs(2) && s.vehicle == seat.model && !crate::damage::wrecked(s))
 }
 
+/// Where a marker over water lands: just above the surface, to swim.
+const SEA_LANDING: f32 = 1.0;
+
+/// Whether the game has water under `at` (the sea, a lake): only then does a
+/// trip that found no ground end in it. Asked from `MID`: from `UPPER` the
+/// game answers no over open sea (seen 2026-12-16).
+fn over_water(m: &Mod, at: Vector3) -> bool {
+    let mut height = 0f32;
+    m.native_exists(n::GET_WATER_HEIGHT_NO_WAVES)
+        && m.call(n::GET_WATER_HEIGHT_NO_WAVES, &Args::new().vector(Vector3::new(at.x, at.y, MID)).ptr(&mut height))
+            .is_some_and(|r| r.bool())
+}
+
+/// Lets the player go in the water at the marker: the ground under open water
+/// never reads as something to stand on, so the trip would otherwise go back.
+/// Settling still takes them back if they drop through land that hadn't loaded.
+fn swim(m: &Mod, h: &mut Held) -> bool {
+    h.to.z = SEA_LANDING;
+    crate::sky_cam::land(m, h.to);
+    let _ = place(m, h.body.guid, h.to);
+    h.released = freeze(m, h.body.guid, false);
+    h.stage = Stage::Settling;
+    h.since = Instant::now();
+    true
+}
+
 fn expired(elapsed: Duration, probe: bool) -> bool {
     elapsed >= if probe { PROBE_LIMIT } else { follow::LIMIT }
 }
@@ -857,6 +883,8 @@ fn advance(m: &Mod, h: &mut Held) -> bool {
     // A fresh packet never changes started. Recovery only retries release;
     // it cannot restart the trip or accept another destination.
     let late = expired(h.started.elapsed(), h.probe);
+    // No ground found over water: land in it instead of going back.
+    if late && h.probe && valid(m, h) && over_water(m, h.to) { return swim(m, h); }
     if late && h.probe {
         if h.stage == Stage::Probing { seeing(m, h.body.guid, h.hover.z, h.hover.z); }
         crate::ui::notify(m, "No safe ground found at the destination. Taking you back.", 5000);
@@ -916,8 +944,9 @@ fn advance(m: &Mod, h: &mut Held) -> bool {
                     seeing(m, g, here.z, z);
                     (Stage::Probing, Vector3::new(h.to.x, h.to.y, z))
                 }
+                Look::Land(ground) if ground < -1.5 && over_water(m, h.to) => return swim(m, h),
                 Look::Land(ground) if ground < -1.5 => {
-                    crate::ui::notify(m, "Your marker is in the water. Set it on land.", 5000);
+                    crate::ui::notify(m, "Your marker is below sea level. Set it on land.", 5000);
                     return !finish(m, h, true);
                 }
                 Look::Land(ground) => { h.to.z = ground + h.clearance; (Stage::Landing, h.to) }
