@@ -1045,17 +1045,29 @@ fn can_release(near: bool, loaded_height: Option<f32>) -> bool {
 /// `Some(true)`: the body went away or the handle is another entity now, so
 /// nothing may move it. `None`: unreadable this tick.
 fn gone(m: &Mod, body: Body) -> Option<bool> {
-    if !world::existence(m, body.guid)? { return Some(true); }
-    Some(world::model_of(m, body.guid)? != body.model)
+    vanished(world::existence(m, body.guid), || world::model_of(m, body.guid), body.model)
+}
+
+/// [`gone`] on its readings; a handle that no longer exists is never asked
+/// for its model.
+fn vanished(exists: Option<bool>, model: impl FnOnce() -> Option<u64>, want: u64) -> Option<bool> {
+    if !exists? { return Some(true); }
+    Some(model()? != want)
 }
 
 /// Sets the body down in the water at `to` and lets it go, with the same
 /// checks as [`release`]: a body that is gone is done with, never moved.
 fn set_down(m: &Mod, body: Body, to: Vector3) -> bool {
-    match gone(m, body) {
+    write_if_same(gone(m, body), || place(m, body.guid, to) && freeze(m, body.guid, false))
+}
+
+/// Runs `write` only on a body known to be the same one: gone is done with,
+/// unreadable waits for the next tick.
+fn write_if_same(gone: Option<bool>, write: impl FnOnce() -> bool) -> bool {
+    match gone {
         Some(true) => true,
         None => false,
-        Some(false) => place(m, body.guid, to) && freeze(m, body.guid, false),
+        Some(false) => write(),
     }
 }
 
@@ -1247,6 +1259,22 @@ mod tests {
         assert!(!water_fallback(false, true, Stage::Probing, true, true), "not out of time");
         assert!(!water_fallback(true, false, Stage::Probing, true, true), "a trip that does not look");
         assert!(!water_fallback(true, true, Stage::Probing, true, false), "a car or its passengers");
+    }
+
+    #[test]
+    fn a_body_that_went_away_or_changed_is_never_moved() {
+        let never = || -> Option<u64> { panic!("asked the model of a handle that is gone") };
+        assert_eq!(vanished(Some(false), never, 7), Some(true), "no longer exists");
+        assert_eq!(vanished(None, never, 7), None, "existence unreadable");
+        assert_eq!(vanished(Some(true), || Some(7), 7), Some(false), "the same body");
+        assert_eq!(vanished(Some(true), || Some(8), 7), Some(true), "another entity on the handle");
+        assert_eq!(vanished(Some(true), || None, 7), None, "model unreadable");
+
+        let no_write = || -> bool { panic!("moved a body that is not known to be ours") };
+        assert!(write_if_same(Some(true), no_write), "gone: done with, not moved");
+        assert!(!write_if_same(None, no_write), "unreadable: try again next tick");
+        assert!(write_if_same(Some(false), || true));
+        assert!(!write_if_same(Some(false), || false), "a failed write is not a release");
     }
 
     #[test]
