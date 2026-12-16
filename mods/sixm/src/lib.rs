@@ -76,6 +76,7 @@ mod control_actions;
 mod menu;
 mod modeswitch;
 mod net;
+mod noclip;
 mod arrival;
 mod npcs;
 mod map_visibility;
@@ -399,6 +400,7 @@ fn main(m: Mod, provider: *const ()) {
         timed(&ticker, "net", || net::tick(&ticker));
         if discord::available() { discord::sample(net::joined(), story::active(&ticker)); }
         timed(&ticker, "tp", || tp::tick(&ticker));
+        noclip::tick(&ticker);
         sky_cam::tick(&ticker);
         killer_cam::tick(&ticker);
         script_cam::tick(&ticker);
