@@ -254,6 +254,7 @@ pub fn vet_remote_looks(
             parts_complete: want.parts_complete && dropped == 0,
             extras_mask: want.extras_mask,
             dirt_level: want.dirt_level,
+            spawn_preset: None,
         },
         dropped,
     })
@@ -277,11 +278,14 @@ pub fn names_version(looks: &VehicleLooks) -> bool {
     looks.kit == 0 && looks.parts.is_empty() && looks.preset != 0 && looks.preset != u32::MAX
 }
 
-/// Whether the copy needs the sender's preset: only looks a script's spawn
-/// stored, naming nothing but a version, ever put a preset on. Looks read off a
-/// player's own car keep main's rule: a copy of another kit is skipped.
+/// Whether the copy needs the sender's preset: only a car a script spawned in
+/// a version ever gets one, as the server stored it (the version alone, or
+/// the owner's full look after it, which keeps `spawn_preset`). Looks read off
+/// a player's own car keep main's rule: a copy of another kit is skipped.
 fn wants_preset(want: &VehicleLooks, have: &VehicleLooks) -> bool {
-    names_version(want) && want.preset != have.preset
+    want.preset != have.preset
+        && (names_version(want)
+            || want.spawn_preset == Some(want.preset) && !kit_matches(want.kit, have.kit))
 }
 
 /// Items are only fitted on a copy whose kit is the sender's.
@@ -396,6 +400,7 @@ fn snapshot_to_looks(model: u64, snap: &crate::paint_factory::ModCompSnapshot) -
         parts_complete: snap.parts_complete,
         extras_mask: None,
         dirt_level: None,
+        spawn_preset: None,
     }
     .canonicalized()
 }
@@ -1599,6 +1604,7 @@ mod tests {
             parts_complete: true,
             extras_mask: None,
             dirt_level: None,
+            spawn_preset: None,
         }
         .canonicalized()
     }
@@ -2663,6 +2669,40 @@ mod tests {
         let mut copy = plain_copy();
         fit(&mut copy, &versioned(1, &make_looks(0x100, 0x77, vec![(LIGHTBAR_SLOT, 0xC1)])));
         assert_eq!(copy.looks.preset, 0x10);
+    }
+
+    #[test]
+    fn a_late_joiner_gets_the_spawn_version_from_the_owners_whole_car() {
+        // The owner's whole car after its version went on, as the server keeps
+        // it: a copy of another kit puts the version on first, then the parts.
+        let full = VehicleLooks { spawn_preset: Some(0x99), ..versioned(2, &make_looks(0x900, 0x99, vec![(LIGHTBAR_SLOT, 0xC1)])) };
+        let mut copy = plain_copy();
+        assert!(matches!(fit(&mut copy, &full), VehicleLooksApplyOutcome::Applied(_)));
+        assert_eq!((copy.looks.kit, copy.looks.preset), (0x900, 0x99));
+        assert!(copy.queued.contains(&0xC1) || copy.looks.parts.contains(&(LIGHTBAR_SLOT, 0xC1)));
+
+        // A copy already in that version: no preset again.
+        let mut copy = plain_copy();
+        copy.apply_preset(0x99);
+        let before = copy.looks.clone();
+        fit(&mut copy, &full);
+        assert_eq!((copy.looks.kit, copy.looks.preset), (before.kit, before.preset));
+    }
+
+    #[test]
+    fn a_version_put_off_then_replaced_by_the_whole_car_still_goes_on() {
+        let t0 = Instant::now();
+        let mut copy = plain_copy();
+        let mut remote = RemoteVehicleLooksState::default();
+        remote.accept(2, &VehicleLooks { version: 1, model: 0x1234, preset: 0x99, spawn_preset: Some(0x99), ..Default::default() });
+        // Not fitted yet (the copy was occupied); the owner's whole car arrives.
+        let full = VehicleLooks { model: 0x1234, spawn_preset: Some(0x99), ..versioned(2, &make_looks(0x900, 0x99, vec![(LIGHTBAR_SLOT, 0xC1)])) };
+        remote.accept(2, &full);
+        for i in 0..20 {
+            let at = t0 + Duration::from_secs(i);
+            if remote.is_due(0x1234, at) { fit_frame(&mut remote, &mut copy, at); }
+        }
+        assert_eq!((copy.looks.kit, copy.looks.preset), (0x900, 0x99));
     }
 
     #[test]
