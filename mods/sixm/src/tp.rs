@@ -470,7 +470,8 @@ fn depart(m: &Mod, me: Guid, route: Route, to: Vector3, probe: bool, direct: boo
     let ground = altitude(m, g).filter(|h| *h <= 2.0);
     let wet = ground.is_none() && route.car().is_none()
         && m.call(n::IS_ENTITY_IN_WATER, &Args::new().guid(g)).is_some_and(|r| r.bool());
-    let from_water = if wet { water_height(m, from) } else { None };
+    // Only once the surface reads: going back sets them down on it.
+    let from_water = if wet { Some(water_height(m, from).ok_or(WAIT_GROUND)?) } else { None };
     let clearance = if wet { 1.0 } else { ground.ok_or(WAIT_GROUND)? };
     let public = if rider { None } else {
         let s = net::player_state(m, 0, None).ok_or("no departure state")?;
@@ -861,7 +862,7 @@ fn swim(m: &Mod, h: &mut Held, water: f32) -> bool {
     if h.stage == Stage::Loading { focus(m, None); }
     h.to.z = water + SWIM_CLEARANCE;
     crate::sky_cam::land(m, h.to);
-    if !place(m, h.body.guid, h.to) || !freeze(m, h.body.guid, false) {
+    if !set_down(m, h.body, h.to) {
         m.log("tp: could not set down in the water; going back");
         return !finish(m, h, true);
     }
@@ -1041,17 +1042,29 @@ fn can_release(near: bool, loaded_height: Option<f32>) -> bool {
 ///
 /// `waited`: long enough for the ground to load. Only then may a height equal
 /// to our own count, for the few places where the land is at 0.
+/// `Some(true)`: the body went away or the handle is another entity now, so
+/// nothing may move it. `None`: unreadable this tick.
+fn gone(m: &Mod, body: Body) -> Option<bool> {
+    if !world::existence(m, body.guid)? { return Some(true); }
+    Some(world::model_of(m, body.guid)? != body.model)
+}
+
+/// Sets the body down in the water at `to` and lets it go, with the same
+/// checks as [`release`]: a body that is gone is done with, never moved.
+fn set_down(m: &Mod, body: Body, to: Vector3) -> bool {
+    match gone(m, body) {
+        Some(true) => true,
+        None => false,
+        Some(false) => place(m, body.guid, to) && freeze(m, body.guid, false),
+    }
+}
+
 fn release(m: &Mod, body: Body, to: Vector3, waited: bool) -> bool {
     let g = body.guid;
-    match world::existence(m, g) {
-        Some(false) => return true,
+    match gone(m, body) {
+        Some(true) => return true,
         None => return false,
-        Some(true) => {}
-    }
-    match world::model_of(m, g) {
-        Some(model) if model != body.model => return true,
-        None => return false,
-        _ => {}
+        Some(false) => {}
     }
     request(m, to);
     if !close(game::coords(m, g), to) && !place(m, g, to) {
@@ -1091,7 +1104,7 @@ fn finish(m: &Mod, h: &mut Held, cancel: bool) -> bool {
     let water = back_to_water(h.stage, h.from_water);
     if !h.released && let Some(water) = water {
         h.to.z = water + SWIM_CLEARANCE;
-        h.released = place(m, h.body.guid, h.to) && freeze(m, h.body.guid, false);
+        h.released = set_down(m, h.body, h.to);
     }
     if !h.released && water.is_none() && !h.adjusted && world::model_of(m, h.body.guid) == Some(h.body.model)
         && let Some(here) = game::coords(m, h.body.guid).filter(|p| close(Some(*p), h.to))
