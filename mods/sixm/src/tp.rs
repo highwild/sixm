@@ -461,7 +461,10 @@ fn depart(m: &Mod, me: Guid, route: Route, to: Vector3, probe: bool, direct: boo
         || entity::is_entity_frozen(m, g) != Some(false) {
         return Err("cannot move safely".into());
     }
-    let clearance = altitude(m, g).filter(|h| *h <= 2.0).ok_or(WAIT_GROUND)?;
+    // A swimmer has water under them, not ground: they leave from it like a
+    // player standing (feet about 1 m below the body).
+    let wet = route.car().is_none() && m.call(n::IS_ENTITY_IN_WATER, &Args::new().guid(g)).is_some_and(|r| r.bool());
+    let clearance = if wet { 1.0 } else { altitude(m, g).filter(|h| *h <= 2.0).ok_or(WAIT_GROUND)? };
     let public = if rider { None } else {
         let s = net::player_state(m, 0, None).ok_or("no departure state")?;
         let same = match route.car() {
@@ -815,27 +818,40 @@ fn valid(m: &Mod, h: &Held) -> bool {
         t.elapsed() < Duration::from_secs(2) && s.vehicle == seat.model && !crate::damage::wrecked(s))
 }
 
-/// Where a marker over water lands: just above the surface, to swim.
-const SEA_LANDING: f32 = 1.0;
+/// How far above the water's surface a player lands, to swim.
+const SWIM_CLEARANCE: f32 = 1.0;
 
-/// Whether the game has water under `at` (the sea, a lake): only then does a
-/// trip that found no ground end in it. Asked from `MID`: from `UPPER` the
-/// game answers no over open sea (seen 2026-12-16).
-fn over_water(m: &Mod, at: Vector3) -> bool {
-    let mut height = 0f32;
-    m.native_exists(n::GET_WATER_HEIGHT_NO_WAVES)
+/// The surface of the water under `at` (the sea, a lake), if the game has
+/// water there and its height reads. Asked from `MID`: from `UPPER` the game
+/// answers no over open sea (seen 2026-12-16).
+fn water_height(m: &Mod, at: Vector3) -> Option<f32> {
+    let mut height = f32::NAN;
+    let water = m.native_exists(n::GET_WATER_HEIGHT_NO_WAVES)
         && m.call(n::GET_WATER_HEIGHT_NO_WAVES, &Args::new().vector(Vector3::new(at.x, at.y, MID)).ptr(&mut height))
-            .is_some_and(|r| r.bool())
+            .is_some_and(|r| r.bool());
+    (water && height.is_finite()).then_some(height)
 }
 
-/// Lets the player go in the water at the marker: the ground under open water
-/// never reads as something to stand on, so the trip would otherwise go back.
-/// Settling still takes them back if they drop through land that hadn't loaded.
-fn swim(m: &Mod, h: &mut Held) -> bool {
-    h.to.z = SEA_LANDING;
+/// Whether a trip that ran out of time lands in the water: only while it was
+/// still looking for ground (none safe found) and still holding the body.
+fn water_fallback(late: bool, probe: bool, stage: Stage, held: bool) -> bool {
+    late && probe && held && matches!(stage, Stage::Probing | Stage::Loading)
+}
+
+/// Lets the player go in the water at the marker, just above the surface at
+/// `water`: the ground under open water never reads as something to stand on,
+/// so the trip would otherwise go back. A move or release that fails takes
+/// them back instead. Settling still takes them back if they drop through
+/// land that hadn't loaded.
+fn swim(m: &Mod, h: &mut Held, water: f32) -> bool {
+    if h.stage == Stage::Loading { focus(m, None); }
+    h.to.z = water + SWIM_CLEARANCE;
     crate::sky_cam::land(m, h.to);
-    let _ = place(m, h.body.guid, h.to);
-    h.released = freeze(m, h.body.guid, false);
+    if !place(m, h.body.guid, h.to) || !freeze(m, h.body.guid, false) {
+        m.log("tp: could not set down in the water; going back");
+        return !finish(m, h, true);
+    }
+    h.released = true;
     h.stage = Stage::Settling;
     h.since = Instant::now();
     true
@@ -852,9 +868,11 @@ fn settle(m: &Mod, h: &mut Held) -> bool {
     // A passenger follows the driver's car, which has its own check.
     let passenger = h.route.grant().is_some_and(|s| s.seat >= 0);
     // Not on a tick that comes late: by then they may be anywhere.
-    let standing = if h.carried || passenger || h.since.elapsed() >= CARRIED * 2 { Footing::Open } else {
-        game::coords(m, g).map_or(Footing::Open, |at| footing(h.to, at, altitude(m, g)))
-    };
+    // Water carries a swimmer: sinking in after the drop is not falling through.
+    let wet = || m.call(n::IS_ENTITY_IN_WATER, &Args::new().guid(g)).is_some_and(|r| r.bool());
+    let standing = if h.carried || passenger || h.since.elapsed() >= CARRIED * 2 { Footing::Open }
+        else if wet() { Footing::Firm }
+        else { game::coords(m, g).map_or(Footing::Open, |at| footing(h.to, at, altitude(m, g))) };
     if standing == Footing::Falling {
         m.log("tp: the ground did not carry us; going back");
         crate::stats::event("ev=tp_fell".into());
@@ -883,14 +901,16 @@ fn advance(m: &Mod, h: &mut Held) -> bool {
     // A fresh packet never changes started. Recovery only retries release;
     // it cannot restart the trip or accept another destination.
     let late = expired(h.started.elapsed(), h.probe);
-    // No ground found over water: land in it instead of going back.
-    if late && h.probe && valid(m, h) && over_water(m, h.to) { return swim(m, h); }
+    let held = valid(m, h) && entity::is_entity_frozen(m, h.body.guid) == Some(true);
+    // No safe ground found over water: land in it instead of going back.
+    if water_fallback(late, h.probe, h.stage, held) && let Some(water) = water_height(m, h.to) {
+        return swim(m, h, water);
+    }
     if late && h.probe {
         if h.stage == Stage::Probing { seeing(m, h.body.guid, h.hover.z, h.hover.z); }
         crate::ui::notify(m, "No safe ground found at the destination. Taking you back.", 5000);
     }
-    if late || !valid(m, h)
-        || entity::is_entity_frozen(m, h.body.guid) != Some(true) {
+    if late || !held {
         return !finish(m, h, true);
     }
     let elapsed = h.since.elapsed();
@@ -906,7 +926,8 @@ fn advance(m: &Mod, h: &mut Held) -> bool {
                 m.log(&format!("tp: ground at the marker read from here after {} ms", elapsed.as_millis()));
                 focus(m, None);
                 if ground < -1.5 {
-                    crate::ui::notify(m, "Your marker is in the water. Set it on land.", 5000);
+                    if let Some(water) = water_height(m, h.to) { return swim(m, h, water); }
+                    crate::ui::notify(m, "Your marker is below sea level. Set it on land.", 5000);
                     return !finish(m, h, true);
                 }
                 crate::puppets::purge_streamed_but(m, h.route.car());
@@ -944,8 +965,8 @@ fn advance(m: &Mod, h: &mut Held) -> bool {
                     seeing(m, g, here.z, z);
                     (Stage::Probing, Vector3::new(h.to.x, h.to.y, z))
                 }
-                Look::Land(ground) if ground < -1.5 && over_water(m, h.to) => return swim(m, h),
                 Look::Land(ground) if ground < -1.5 => {
+                    if let Some(water) = water_height(m, h.to) { return swim(m, h, water); }
                     crate::ui::notify(m, "Your marker is below sea level. Set it on land.", 5000);
                     return !finish(m, h, true);
                 }
@@ -1184,6 +1205,16 @@ pub fn stop(m: &Mod) { cancel(m, true); }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_water_fallback_is_only_for_a_trip_still_looking() {
+        assert!(water_fallback(true, true, Stage::Probing, true));
+        assert!(water_fallback(true, true, Stage::Loading, true));
+        assert!(!water_fallback(true, true, Stage::Landing, true), "safe ground was found");
+        assert!(!water_fallback(true, true, Stage::Probing, false), "the body is not held");
+        assert!(!water_fallback(false, true, Stage::Probing, true), "not out of time");
+        assert!(!water_fallback(true, false, Stage::Probing, true), "a trip that does not look");
+    }
 
     #[test]
     fn waypoint_requires_a_ground_read_before_descent() {
