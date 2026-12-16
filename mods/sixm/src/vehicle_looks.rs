@@ -60,8 +60,6 @@ const VEHICLE_LOOKS_MAX_DEFERS: u8 = 180;
 /// Wait between checks after that, for as long as the copy stays moving or
 /// occupied (a long drive, NPC traffic). A check is a speed read and seat reads.
 const VEHICLE_LOOKS_SLOW_DEFER_RETRY: Duration = Duration::from_secs(10);
-/// A preset goes on below this speed (m/s), with people in the car or not.
-const PRESET_SPEED: f32 = 3.0;
 /// First resend of a revision the server has not echoed; doubles per try.
 const VEHICLE_LOOKS_RESEND_FIRST: Duration = Duration::from_secs(1);
 /// Longest wait between resends of an unconfirmed revision.
@@ -279,13 +277,11 @@ pub fn names_version(looks: &VehicleLooks) -> bool {
     looks.kit == 0 && looks.parts.is_empty() && looks.preset != 0 && looks.preset != u32::MAX
 }
 
-/// Whether the copy needs the sender's preset before parts are any use: its
-/// kit is another one, or the looks name nothing but a preset.
+/// Whether the copy needs the sender's preset: only looks a script's spawn
+/// stored, naming nothing but a version, ever put a preset on. Looks read off a
+/// player's own car keep main's rule: a copy of another kit is skipped.
 fn wants_preset(want: &VehicleLooks, have: &VehicleLooks) -> bool {
-    want.preset != 0
-        && want.preset != u32::MAX
-        && want.preset != have.preset
-        && (names_version(want) || !kit_matches(want.kit, have.kit))
+    names_version(want) && want.preset != have.preset
 }
 
 /// Items are only fitted on a copy whose kit is the sender's.
@@ -559,12 +555,11 @@ pub(crate) fn apply_detailed(
     let speed = m
         .call(n::GET_ENTITY_SPEED, &Args::new().guid(car))
         .map(|r| r.float());
-    match speed {
-        Some(v) if (0.0..PRESET_SPEED).contains(&v) => {}
-        Some(_) => return VehicleLooksApplyOutcome::Deferred("moving"),
-        None => return VehicleLooksApplyOutcome::Deferred("unreadable"),
+    // A preset changes the car's kit, so like parts it waits for a stopped,
+    // confirmed-empty copy.
+    if let Err(why) = copy_writable(speed, seats_empty(m, car)) {
+        return VehicleLooksApplyOutcome::Deferred(why);
     }
-    let parts_wait = copy_writable(speed, seats_empty(m, car)).err();
 
     let model_loaded = !m.native_exists(n::HAS_MODEL_LOADED)
         || m.call(n::HAS_MODEL_LOADED, &Args::new().u64(model))
@@ -584,8 +579,9 @@ pub(crate) fn apply_detailed(
         && model_loaded
     {
         let sent = LiveCopy { m, car, model }.apply_preset(want.preset);
+        // A call that did not go out is tried again; one that did is not read.
         return VehicleLooksApplyOutcome::Applied(VehicleLooksApplyReport {
-            converged: true,
+            converged: sent,
             dispatch_failed: usize::from(!sent),
             ..VehicleLooksApplyReport::default()
         });
@@ -607,14 +603,13 @@ pub(crate) fn apply_detailed(
         have,
         awaiting,
         siren_on,
-        parts_wait,
         crate::paint_factory::catalog_slot,
         paint_ok,
     )
 }
 
 /// The part of [`apply_detailed`] after the guards: puts the sender's preset on
-/// when the copy needs it, then, unless `parts_wait`, checks the kit, vets the
+/// when the copy needs it, then checks the kit, vets the
 /// items against the catalog (`slot_of`, `paint_ok`), fits the missing ones on
 /// `copy` and confirms them by readback. `have` is the copy's reading at the
 /// start of the pass.
@@ -630,7 +625,6 @@ fn fit_copy(
     have: VehicleLooks,
     awaiting: &[u32],
     siren_on: bool,
-    parts_wait: Option<&'static str>,
     slot_of: impl Fn(u32) -> Option<u32>,
     paint_ok: impl Fn(u32) -> bool,
 ) -> VehicleLooksApplyOutcome {
@@ -652,7 +646,7 @@ fn fit_copy(
                 });
             }
         }
-        if siren_on && (names_version(want) || parts_wait.is_some()) {
+        if siren_on {
             siren_on = !copy.reassert_siren();
         }
     }
@@ -664,9 +658,6 @@ fn fit_copy(
             exact: true,
             ..VehicleLooksApplyReport::default()
         });
-    }
-    if let Some(why) = parts_wait {
-        return VehicleLooksApplyOutcome::Deferred(why);
     }
     if !kit_matches(want.kit, have.kit) {
         return VehicleLooksApplyOutcome::Skipped("kit differs and the preset did not bring it");
@@ -2644,9 +2635,9 @@ mod tests {
         }
     }
 
-    fn fit(copy: &mut FakeCopy, want: &VehicleLooks, wait: Option<&'static str>) -> VehicleLooksApplyOutcome {
+    fn fit(copy: &mut FakeCopy, want: &VehicleLooks) -> VehicleLooksApplyOutcome {
         let have = copy.looks.clone();
-        fit_copy(copy, want, have, &[], false, wait, catalog, paint)
+        fit_copy(copy, want, have, &[], false, catalog, paint)
     }
 
     #[test]
@@ -2656,23 +2647,21 @@ mod tests {
         assert!(names_version(&named));
         assert!(!names_version(&make_looks(0x100, 0x99, Vec::new())));
         let mut copy = plain_copy();
-        // The driver sits in it already: a preset goes on all the same.
-        let VehicleLooksApplyOutcome::Applied(r) = fit(&mut copy, &named, Some("occupied")) else { panic!() };
+        let VehicleLooksApplyOutcome::Applied(r) = fit(&mut copy, &named) else { panic!() };
         assert!(r.converged && r.exact);
         assert!(holds_exactly(&named, &copy.looks));
         assert_eq!(copy.looks.kit, 0x900);
 
-        // The owner's full looks, on a copy of another kit: preset, then parts.
+        // A player's own car read off the street, on a copy of another kit: no
+        // preset from that, the copy is skipped as before.
         let full = versioned(2, &make_looks(0x900, 0x99, vec![(LIGHTBAR_SLOT, 0xC1)]));
         let mut copy = plain_copy();
-        assert_eq!(fit(&mut copy, &full, Some("occupied")), VehicleLooksApplyOutcome::Deferred("occupied"));
-        assert_eq!((copy.looks.kit, copy.queued.len()), (0x900, 0));
-        let VehicleLooksApplyOutcome::Applied(r) = fit(&mut copy, &full, None) else { panic!() };
-        assert_eq!((r.dispatched, copy.queued.as_slice()), (1, &[0xC1][..]));
+        assert!(matches!(fit(&mut copy, &full), VehicleLooksApplyOutcome::Skipped(_)));
+        assert_eq!((copy.looks.kit, copy.looks.preset, copy.queued.len()), (0x100, 0x10, 0));
 
         // The same kit: the preset is left alone, parts do it.
         let mut copy = plain_copy();
-        fit(&mut copy, &versioned(1, &make_looks(0x100, 0x77, vec![(LIGHTBAR_SLOT, 0xC1)])), None);
+        fit(&mut copy, &versioned(1, &make_looks(0x100, 0x77, vec![(LIGHTBAR_SLOT, 0xC1)])));
         assert_eq!(copy.looks.preset, 0x10);
     }
 
@@ -2700,7 +2689,7 @@ mod tests {
         assert!(tracker.reconciling());
         for i in 0..3 {
             reconcile_step(&mut tracker, 5, t0 + Duration::from_secs(i), || Some(copy.borrow().looks.clone()),
-                |want, _, _| fit(&mut copy.borrow_mut(), want, Some("occupied")), |_| {});
+                |want, _, _| fit(&mut copy.borrow_mut(), want), |_| {});
         }
         assert!(!tracker.reconciling());
         let car = copy.borrow().looks.clone();
@@ -2718,7 +2707,7 @@ mod tests {
     ) -> RemoteLooksStepResult {
         remote.pass(7, at, |want, awaiting, siren_on| {
             let have = copy.read().expect("readable");
-            fit_copy(copy, want, have, awaiting, siren_on, None, catalog, paint)
+            fit_copy(copy, want, have, awaiting, siren_on, catalog, paint)
         })
     }
 
@@ -2880,7 +2869,7 @@ mod tests {
                 || reading.clone(),
                 |want, awaiting, siren_on| {
                     let have = copy.read().expect("readable");
-                    fit_copy(copy, want, have, awaiting, siren_on, None, catalog, paint)
+                    fit_copy(copy, want, have, awaiting, siren_on, catalog, paint)
                 },
                 |_| {},
             )
@@ -2946,7 +2935,7 @@ mod tests {
             || reading.clone(),
             |want, awaiting, siren_on| {
                 let have = copy.read().expect("readable");
-                fit_copy(&mut copy, want, have, awaiting, siren_on, None, catalog, paint)
+                fit_copy(&mut copy, want, have, awaiting, siren_on, catalog, paint)
             },
             |_| {},
         );
