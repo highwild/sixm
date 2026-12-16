@@ -855,8 +855,11 @@ impl LocalVehicleLooksTracker {
             *seen = base.version;
         }
         let no_reference = self.last_sent_canon.is_none() && self.unconfirmed.is_none();
+        // The server stamps the spawn's preset on what it keeps: that alone is
+        // no change from what we sent.
         let set_over_ours = self.last_sent_wire.as_ref().is_some_and(|sent| {
-            sent.model == base.model && base.version >= sent.version && sent != base
+            sent.model == base.model && base.version >= sent.version
+                && *sent != VehicleLooks { spawn_preset: sent.spawn_preset, ..base.clone() }
         });
         let start = match self.handover {
             Handover::Clear => no_reference || set_over_ours,
@@ -942,6 +945,7 @@ impl LocalVehicleLooksTracker {
         // differs from them, so the car's own paint and parts go out.
         let mut canon = if names_version(&stored) { &stored } else { reading }.canonicalized();
         canon.version = 0;
+        canon.spawn_preset = None;
         canon.model = stored.model;
         let seen = self.versions.entry(object_id).or_insert(0);
         *seen = (*seen).max(stored.version);
@@ -2186,6 +2190,24 @@ mod tests {
         assert!(!owner.reconciling());
         // A set that took the same version as the one waiting is the one the server kept.
         owner.sync_baseline(id, model, Some(&set_at(2, 0xA1)));
+        assert!(owner.reconciling());
+    }
+
+    #[test]
+    fn the_servers_echo_of_our_own_look_on_a_spawned_version_is_not_an_override() {
+        let t0 = Instant::now();
+        let (id, model) = (9, 0xC09);
+        let tuned = VehicleLooks { model, ..make_looks(0x900, 0x99, vec![(LIGHTBAR_SLOT, 0xC1)]) };
+        let mut owner = LocalVehicleLooksTracker::new(VEHICLE_LOOKS_POLL_INTERVAL, Duration::ZERO);
+        let sent = owner.observe(id, model, &tuned, t0).unwrap();
+        assert_eq!(sent.spawn_preset, None);
+        // The server stamps the spawn's preset on what it keeps and echoes that.
+        owner.sync_baseline(id, model, Some(&VehicleLooks { spawn_preset: Some(0x99), ..sent.clone() }));
+        assert!(!owner.reconciling(), "our own look came back: nothing to undo");
+        // A real set from a script, as new as ours, still wins.
+        owner.sync_baseline(id, model, Some(&VehicleLooks {
+            spawn_preset: Some(0x99), model, ..versioned(1, &make_looks(0x900, 0x99, vec![(LIGHTBAR_SLOT, 0xC2)]))
+        }));
         assert!(owner.reconciling());
     }
 
