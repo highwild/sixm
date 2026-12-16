@@ -482,6 +482,8 @@ fn main(m: Mod, provider: *const ()) {
         protection::drain(&unloader);
         skin::stop(&unloader);
         resources::unload(&unloader);
+        // After the resources: noclip they leave puts the body back now.
+        noclip::stop(&unloader);
         // After the resources: a clip they leave is stopped now, with no tick to come.
         anim::unload(&unloader);
         directory::hide();
